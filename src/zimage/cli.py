@@ -6,6 +6,9 @@ import platform
 import shutil
 from pathlib import Path
 import traceback
+import random
+import time
+import uuid
 from importlib.metadata import PackageNotFoundError, version as package_version
 
 # ANSI escape codes for colors (kept for stdout output in run_models)
@@ -28,6 +31,7 @@ try:
                 get_db_path,
                 get_config_path,
                 load_config,
+                history_disabled,
             )
             from zimage.logger import get_logger, setup_logging
         except ImportError:
@@ -42,6 +46,7 @@ try:
                 get_db_path,
                 get_config_path,
                 load_config,
+                history_disabled,
             )
             from logger import get_logger, setup_logging
     elif __package__:
@@ -55,6 +60,7 @@ try:
             get_db_path,
             get_config_path,
             load_config,
+            history_disabled,
         )
         from .logger import get_logger, setup_logging
     else:
@@ -70,6 +76,7 @@ try:
             get_db_path,
             get_config_path,
             load_config,
+            history_disabled,
         )
         from logger import get_logger, setup_logging
 except ImportError:
@@ -85,6 +92,7 @@ except ImportError:
         get_db_path,
         get_config_path,
         load_config,
+        history_disabled,
     )
     from logger import get_logger, setup_logging
 
@@ -527,6 +535,123 @@ def run_generation(args):
         traceback.print_exc()
 
 
+def run_edit(args):
+    """Run img2img or inpainting from a local image or a history ID."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    try:
+        if __package__:
+            from .engine import edit_image
+            from .storage import save_image, record_generation
+            from .hardware import MODEL_ID_MAP
+        else:
+            from engine import edit_image
+            from storage import save_image, record_generation
+            from hardware import MODEL_ID_MAP
+
+        if (args.source is None) == (args.source_id is None):
+            raise ValueError("Provide exactly one of --source or --source-id")
+        mode = args.mode
+        if mode == "img2img" and args.mask is not None:
+            raise ValueError("--mask requires --mode inpaint")
+        if args.strength is None:
+            args.strength = 1.0 if mode == "inpaint" else 0.6
+        if not 0 < args.strength <= 1 or int(args.steps * args.strength) < 1:
+            raise ValueError("Strength must be in (0, 1] and allow at least one denoising step")
+        config = load_config()
+        if not 1 <= args.steps <= config.get("max_steps", 50):
+            raise ValueError("Steps exceed configured limits")
+
+        parent_id = args.source_id
+        source_path = Path(args.source) if args.source else None
+        if parent_id is not None:
+            item = db.get_generation(parent_id)
+            if not item or not item.get("filename"):
+                raise ValueError(f"History item {parent_id} not found")
+            source_path = OUTPUTS_DIR / Path(item["filename"]).name
+        if not source_path.is_file():
+            raise ValueError(f"Source image not found: {source_path}")
+        if source_path.stat().st_size > 20 * 1024 * 1024:
+            raise ValueError("Source image exceeds 20 MB")
+
+        with Image.open(source_path) as opened:
+            if opened.format not in {"PNG", "JPEG", "WEBP"} or opened.width * opened.height > 16_000_000:
+                raise ValueError("Source must be PNG, JPEG, or WebP under 16 megapixels")
+            init_image = ImageOps.exif_transpose(opened).convert("RGB")
+        mask = None
+        if mode == "inpaint":
+            if not args.mask:
+                raise ValueError("Inpainting requires --mask")
+            if args.mask.stat().st_size > 20 * 1024 * 1024:
+                raise ValueError("Mask image exceeds 20 MB")
+            with Image.open(args.mask) as opened:
+                if opened.format not in {"PNG", "JPEG", "WEBP"} or opened.width * opened.height > 16_000_000:
+                    raise ValueError("Mask must be PNG, JPEG, or WebP under 16 megapixels")
+                oriented_mask = ImageOps.exif_transpose(opened)
+                if oriented_mask.size != init_image.size:
+                    raise ValueError("Mask must be PNG, JPEG, or WebP and match source dimensions")
+                mask = oriented_mask.convert("L")
+            if not mask.getbbox():
+                raise ValueError("Mask must contain a white area")
+
+        width = args.width or max(16, round(init_image.width / 16) * 16)
+        height = args.height or max(16, round(init_image.height / 16) * 16)
+        if (width < 16 or height < 16 or width % 16 or height % 16 or
+                width > config.get("max_width", 4096) or height > config.get("max_height", 4096)):
+            raise ValueError("Dimensions must be multiples of 16 within configured limits")
+
+        loras = []
+        db_loras = []
+        for filename, weight in args.lora:
+            path = Path(filename)
+            if not path.is_file():
+                path = LORAS_DIR / filename
+            if not path.is_file():
+                raise ValueError(f"LoRA file not found: {filename}")
+            loras.append((str(path.resolve()), weight))
+            info = db.get_lora_by_filename(path.name)
+            if info:
+                db_loras.append({"id": info["id"], "strength": weight})
+
+        seed = args.seed if args.seed is not None else random.randint(0, 2**31 - 1)
+        started = time.time()
+        result = edit_image(
+            prompt=args.prompt, init_image=init_image, mask_image=mask,
+            strength=args.strength, steps=args.steps, width=width, height=height,
+            seed=seed, precision=args.precision, loras=loras,
+        )
+        keep_history = not args.no_history and not history_disabled()
+        if args.output:
+            final_path = Path(args.output).expanduser().resolve()
+            final_path.parent.mkdir(parents=True, exist_ok=True)
+            result.save(final_path)
+            history_path = (final_path if final_path.parent == OUTPUTS_DIR.resolve()
+                            else save_image(result, args.prompt)) if keep_history else None
+        else:
+            final_path = save_image(result, args.prompt)
+            history_path = final_path
+
+        if keep_history:
+            source_filename = None
+            if parent_id is None:
+                inputs_dir = get_data_dir() / "inputs"
+                inputs_dir.mkdir(parents=True, exist_ok=True)
+                source_filename = f"{uuid.uuid4().hex}.png"
+                init_image.save(inputs_dir / source_filename)
+            record_generation(
+                prompt=args.prompt, steps=args.steps, width=result.width, height=result.height,
+                filename=history_path.name, generation_time=time.time() - started,
+                file_size_kb=history_path.stat().st_size / 1024,
+                model=MODEL_ID_MAP[args.precision], cfg_scale=0.0, seed=seed,
+                precision=args.precision, loras=db_loras, parent_id=parent_id,
+                source_filename=source_filename, mode=mode, strength=args.strength,
+            )
+        print(str(final_path))
+    except (ValueError, OSError, UnidentifiedImageError) as exc:
+        log_error(str(exc))
+        raise SystemExit(1) from exc
+
+
 def run_server(args):
     """Start the FastAPI server via uvicorn."""
     import uvicorn
@@ -617,6 +742,29 @@ def main():
 
     parser_gen.add_argument("--lora", action=LoraAction, default=[], help="LoRA filename or path, optionally with strength (e.g. 'pixel.safetensors:0.8'). Strength must be between -1.0 and 2.0. Can be used multiple times.")
     parser_gen.set_defaults(func=run_generation)
+
+    # `edit` is the friendly command; specific forms remain for scripts.
+    for command in ("edit", "img2img", "inpaint"):
+        parser_edit = subparsers.add_parser(command, help="Edit or inpaint an existing image")
+        parser_edit.add_argument("prompt", help="Prompt for the edited image")
+        source_group = parser_edit.add_mutually_exclusive_group(required=True)
+        source_group.add_argument("--source", type=Path, help="Local PNG, JPEG, or WebP source image")
+        source_group.add_argument("--source-id", type=int, help="History item ID to edit")
+        if command == "edit":
+            parser_edit.add_argument("--mode", choices=["img2img", "inpaint"], default="img2img")
+        else:
+            parser_edit.set_defaults(mode=command)
+        parser_edit.add_argument("--mask", type=Path, help="Mask image for inpainting (white edits, black preserves)")
+        parser_edit.add_argument("--strength", type=float, default=None, help="Edit strength (default: 0.6 for img2img, 1.0 for inpaint)")
+        parser_edit.add_argument("--steps", type=int, default=9)
+        parser_edit.add_argument("--width", type=int, default=None, help="Output width (default: source width rounded to 16)")
+        parser_edit.add_argument("--height", type=int, default=None, help="Output height (default: source height rounded to 16)")
+        parser_edit.add_argument("--seed", type=int, default=None)
+        parser_edit.add_argument("--precision", type=str.lower, choices=["full", "q8", "q4"], default="q8")
+        parser_edit.add_argument("--lora", action=LoraAction, default=[])
+        parser_edit.add_argument("--output", "-o", type=Path)
+        parser_edit.add_argument("--no-history", action="store_true")
+        parser_edit.set_defaults(func=run_edit)
 
     # Subcommand: serve
     parser_serve = subparsers.add_parser("serve", help="Start Z-Image Web Server")

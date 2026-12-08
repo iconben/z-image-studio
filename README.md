@@ -14,7 +14,7 @@
 [![Docs](https://img.shields.io/badge/docs-deepwiki.com-blue)](https://deepwiki.com/iconben/z-image-studio)
 [![AgentSeal MCP](https://agentseal.org/api/v1/mcp/https-githubcom-iconben-z-image-studio/badge)](https://agentseal.org/mcp/https-githubcom-iconben-z-image-studio)
 
-A Cli, a webUI, and a MCP server for the **Z-Image-Turbo** text-to-image generation model (`Tongyi-MAI/Z-Image-Turbo` and its variants).
+A CLI, a web UI, and an MCP server for **Z-Image-Turbo** image generation and editing (`Tongyi-MAI/Z-Image-Turbo` and its variants).
 
 This tool is designed to run efficiently on local machines for Windows/Mac/Linux users. It features specific optimizations for **NVIDIA (CUDA)**, **AMD on Linux (ROCm)**, **Intel (XPU)**, and **Apple Silicon (MPS)**, falling back to CPU if no compatible GPU is detected.
 
@@ -22,7 +22,7 @@ This tool is designed to run efficiently on local machines for Windows/Mac/Linux
 
 ## Features
 **Hybrid Interfaces**: 
-  *   **CLI**: Fast, direct image generation from the terminal.
+  *   **CLI**: Generate, edit, and inpaint images from the terminal.
   *   **Web UI**: Modern web interface for interactive generation.
   *   **MCP Server**: Capability to be called by AI agents.
 
@@ -40,13 +40,14 @@ This tool is designed to run efficiently on local machines for Windows/Mac/Linux
 ### Web UI features
 *   **Multilanguage Support**: English, Japanese, Chinese Simplified (zh-CN), and Chinese Traditional (zh-TW) are supported.
 *   **History Browser**: Efficiently search and browse your past generations with a paginated history that loads more items as you scroll.
+*   **Image Editing**: Use the same Z-Image-Turbo model for image-to-image variations and mask-guided inpainting. Upload a source image or choose Edit on a history item, then adjust the prompt and edit strength. In inpainting mode, paint the area to replace.
 *   **Hardware-aware Model Recommendation**: The Web UI dynamically presents model precision options based on your system's detected RAM/VRAM, recommending the optimal choice for your hardware. You can also inspect available models and recommendations via the CLI.
 *   **Image Sharing**: The generated image can be downloaded to browser download directory, conveniently shared via OS share protocol, and copied into clipboard. 
 *   **Theme Switch**: Light, dark and auto themes.
 *   **Mobile compatible**: Responsive layout for mobile devices.
 
 ### MCP features
-*   **MCP Server (stdio + SSE + Streamable HTTP)**: Expose tools for image generation, listing models, and viewing history over Model Context Protocol; stdio entrypoints (`zimg mcp`, `zimg-mcp`) for local agents, SSE available at `/mcp-sse`, and MCP 2025-03-26 Streamable HTTP transport at `/mcp`.
+*   **MCP Server (stdio + SSE + Streamable HTTP)**: Expose image generation, img2img, inpainting, model listing, and history tools over Model Context Protocol; stdio entrypoints (`zimg mcp`, `zimg-mcp`) for local agents, SSE available at `/mcp-sse`, and MCP 2025-03-26 Streamable HTTP transport at `/mcp`.
 *   **Transport-Agnostic Content**: All transports (stdio, SSE, Streamable HTTP) return identical structured content for consistent agent integration.
 *   **Client Transport Selection**: Clients should try Streamable HTTP (`/mcp`) first for optimal performance, falling back to SSE (`/mcp-sse`) if needed.
 
@@ -355,6 +356,19 @@ Generate images directly from the command line using the `generate` (or `gen`) s
 # Basic generation
 zimg generate "A futuristic city with neon lights"
 
+# Edit a local image with the same Turbo model
+zimg edit "A watercolor version" --source photo.png --strength 0.6
+
+# White areas of mask.png are regenerated; black areas are preserved
+zimg edit "Replace the sky with clouds" --mode inpaint --source photo.png --mask mask.png
+
+# Use an existing history item as the source
+zimg edit "A nighttime version" --source-id 42
+
+# The direct img2img and inpaint subcommands remain available for scripts
+zimg img2img "A watercolor version" --source photo.png
+zimg inpaint "Replace the sky" --source photo.png --mask mask.png
+
 # Using the alias 'gen'
 zimg gen "A cute cat"
 
@@ -399,7 +413,7 @@ zimg serve          # Both Streamable HTTP (/mcp) and SSE (/mcp-sse) available
 zimg serve --disable-mcp   # Disable all MCP endpoints
 ```
 
-Available tools: `generate` (prompt to image), `list_models`, and `list_history`. Logs are routed to stderr to keep MCP stdio clean.
+Available tools: `generate`, `img2img`, `inpaint`, `list_models`, and `list_history`. Logs are routed to stderr to keep MCP stdio clean. Editing tools accept one `source_id`, `source_image_base64`, or (stdio only) `source_path`. Inpainting also requires `mask_image_base64` or (stdio only) `mask_path`.
 
 #### Connecting an AI agent (e.g., Claude Desktop) to `zimg-mcp`
 1. Ensure dependencies are installed (`uv sync`) and that `zimg-mcp` is on PATH (installed via `uv tool install .` or run locally via `uv run zimg-mcp`).
@@ -456,7 +470,7 @@ Available tools: `generate` (prompt to image), `list_models`, and `list_history`
    }
    ```
    Detailed syntax may vary, please refer to the specific agent's documentation.
-5. The agent will receive tools: `generate`, `list_models`, `list_history`.
+5. The agent will receive tools: `generate`, `img2img`, `inpaint`, `list_models`, `list_history`.
 
 
 #### MCP Content Structure

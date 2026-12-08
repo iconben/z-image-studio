@@ -160,6 +160,35 @@
                     <div class="card-body">
                         <h5 class="card-title mb-3" data-i18n="settings_title">Settings</h5>
                         <form id="generateForm">
+                            <div class="mb-3">
+                                <label for="imageMode" class="form-label fw-bold" data-i18n="edit_mode_label">Mode</label>
+                                <select id="imageMode" class="form-select">
+                                    <option value="txt2img" data-i18n="mode_txt2img">Text to image</option>
+                                    <option value="img2img" data-i18n="mode_img2img">Image to image</option>
+                                    <option value="inpaint" data-i18n="mode_inpaint">Inpainting</option>
+                                </select>
+                            </div>
+                            <div id="editControls" class="mb-3 d-none">
+                                <label for="editSourceFile" class="form-label" data-i18n="edit_source_label">Source image</label>
+                                <input id="editSourceFile" type="file" class="form-control" accept="image/png,image/jpeg,image/webp">
+                                <small id="editSourceStatus" class="form-text text-muted" data-i18n="edit_source_hint">Upload an image or choose Edit in history.</small>
+                                <div id="editCanvasWrap" class="edit-canvas-wrap mt-2 d-none">
+                                    <img id="editSourcePreview" alt="Source image">
+                                    <canvas id="editMaskCanvas" aria-label="Paint image areas to replace"></canvas>
+                                </div>
+                                <div id="maskControls" class="d-none mt-2">
+                                    <label for="editBrushSize" class="form-label" data-i18n="edit_brush_label">Brush size</label>
+                                    <input id="editBrushSize" type="range" class="form-range" min="5" max="150" value="40">
+                                    <div class="d-flex gap-2">
+                                        <button id="editMaskUndo" type="button" class="btn btn-sm btn-outline-secondary" data-i18n="edit_undo">Undo stroke</button>
+                                        <button id="editMaskClear" type="button" class="btn btn-sm btn-outline-secondary" data-i18n="edit_clear">Clear mask</button>
+                                    </div>
+                                    <small class="form-text text-muted" data-i18n="edit_mask_hint">Paint white over the area to replace.</small>
+                                </div>
+                                <label for="editStrength" class="form-label mt-3" data-i18n="edit_strength_label">Edit strength</label>
+                                <input id="editStrength" type="range" class="form-range" min="0.05" max="1" step="0.05" value="0.6">
+                                <span id="editStrengthValue" class="small text-muted">0.60</span>
+                            </div>
                             <div class="mb-2">
                                 <label for="prompt" class="form-label fw-bold" data-i18n="prompt_label">Prompt</label>
                                 <textarea class="form-control" id="prompt" rows="6" placeholder="Describe your image..." data-i18n-placeholder="prompt_placeholder" data-i18n-value="default_prompt" required></textarea>
@@ -319,6 +348,7 @@
                             </div>
                             <!-- Buttons Row (full width, horizontal) -->
                             <div class="d-flex gap-2 flex-wrap">
+                                <button id="editPreviewBtn" type="button" class="btn btn-outline-primary flex-fill" data-i18n="edit_btn">Edit</button>
                                 <button id="shareBtn" class="btn btn-primary flex-fill" title="Share" data-i18n-title="share_btn" data-bs-toggle="tooltip" data-bs-placement="top">
                                     <i class="bi bi-share-fill"></i>
                                     <span class="ms-1 d-none d-sm-inline" data-i18n="share_btn">Share</span>

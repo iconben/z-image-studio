@@ -19,7 +19,8 @@ warnings.filterwarnings(
 )
 
 import torch
-from diffusers import ZImagePipeline
+from diffusers import ZImagePipeline, ZImageImg2ImgPipeline, ZImageInpaintPipeline
+from PIL import Image
 
 try:
     from .sdnq_policy import apply_sdnq_compile_policy
@@ -432,6 +433,87 @@ def generate_image(
             torch.cuda.empty_cache()
 
     return image
+
+
+def edit_image(
+    prompt: str,
+    init_image: Image.Image,
+    mask_image: Image.Image | None,
+    strength: float,
+    steps: int,
+    width: int,
+    height: int,
+    seed: int,
+    precision: PrecisionId = "q8",
+    loras: list[tuple[str, float]] | None = None,
+) -> Image.Image:
+    """Edit an image using the official Z-Image task pipeline and cached model components.
+
+    A white mask pixel selects the region to regenerate. The inpainting pipeline
+    blends original and generated latents during every denoising step.
+    """
+    global _is_using_compiled_transformer
+    base_pipe = load_pipeline(precision=precision)
+    pipeline_type = ZImageInpaintPipeline if mask_image is not None else ZImageImg2ImgPipeline
+    pipe = pipeline_type(**base_pipe.components)
+    adapters = []
+    lora_data = []
+    try:
+        if loras:
+            for index, (path, weight) in enumerate(loras):
+                state_dict = load_file(path)
+                remapped = {
+                    key.replace("diffusion_model.", "transformer.", 1) if key.startswith("diffusion_model.") else key: value
+                    for key, value in state_dict.items()
+                }
+                name = f"edit_lora_{index}"
+                lora_data.append((name, remapped, weight))
+                pipe.transformer.load_lora_adapter(remapped, adapter_name=name, prefix="transformer")
+                adapters.append((name, weight))
+            pipe.transformer.set_adapters(
+                [name for name, _ in adapters], weights=[weight for _, weight in adapters]
+            )
+
+        kwargs = {
+            "prompt": prompt,
+            "image": init_image.convert("RGB").resize((width, height), Image.Resampling.LANCZOS),
+            "strength": strength,
+            "num_inference_steps": steps,
+            "guidance_scale": 0.0,
+            "generator": torch.Generator(device=base_pipe.device).manual_seed(seed),
+        }
+        if mask_image is not None:
+            kwargs["mask_image"] = mask_image.convert("L").resize((width, height), Image.Resampling.NEAREST)
+        try:
+            with torch.inference_mode():
+                return pipe(**kwargs).images[0]
+        except RuntimeError as exc:
+            message = str(exc).lower()
+            is_compile_error = any(marker in message for marker in (
+                "shape of the mask", "pow_by_natural", "sympy", "indexed tensor", "does not match"
+            ))
+            if not (is_compile_error and _is_using_compiled_transformer and _cached_original_transformer is not None):
+                raise
+            log_warn("torch.compile failed during edit; retrying with uncompiled transformer")
+            if adapters:
+                pipe.transformer.unload_lora()
+            base_pipe.transformer = _cached_original_transformer
+            _is_using_compiled_transformer = False
+            pipe = pipeline_type(**base_pipe.components)
+            adapters = []
+            for name, remapped, weight in lora_data:
+                pipe.transformer.load_lora_adapter(remapped, adapter_name=name, prefix="transformer")
+                adapters.append((name, weight))
+            if adapters:
+                pipe.transformer.set_adapters(
+                    [name for name, _ in adapters], weights=[weight for _, weight in adapters]
+                )
+            with torch.inference_mode():
+                return pipe(**kwargs).images[0]
+    finally:
+        if adapters:
+            pipe.transformer.unload_lora()
+        cleanup_memory()
 
 def cleanup_memory():
     import gc

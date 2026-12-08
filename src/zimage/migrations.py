@@ -47,6 +47,7 @@ def init_db():
     
     # Run schema migrations
     _migrate_add_precision_column(cursor)
+    _migrate_add_edit_columns(cursor)
     _migrate_create_generation_loras_table(cursor)
     _normalize_historical_data(cursor)
     
@@ -61,6 +62,21 @@ def _migrate_add_precision_column(cursor: sqlite3.Cursor):
     
     if "precision" not in columns:
         cursor.execute("ALTER TABLE generations ADD COLUMN precision TEXT DEFAULT 'full'")
+
+
+def _migrate_add_edit_columns(cursor: sqlite3.Cursor):
+    """Add nullable lineage data without changing existing generation records."""
+    cursor.execute("PRAGMA table_info(generations)")
+    columns = {row[1] for row in cursor.fetchall()}
+    additions = {
+        "parent_id": "INTEGER REFERENCES generations(id) ON DELETE SET NULL",
+        "source_filename": "TEXT",
+        "mode": "TEXT NOT NULL DEFAULT 'txt2img'",
+        "strength": "REAL",
+    }
+    for name, definition in additions.items():
+        if name not in columns:
+            cursor.execute(f"ALTER TABLE generations ADD COLUMN {name} {definition}")
 
 def _migrate_create_generation_loras_table(cursor: sqlite3.Cursor):
     """Create table for many-to-many relationship between generations and LoRAs."""

@@ -16,9 +16,11 @@ import sys
 import uuid
 import random
 import json
+from io import BytesIO
+from PIL import Image, ImageOps, UnidentifiedImageError
 # Handle both module execution and direct execution scenarios
 try:
-    from .engine import generate_image, cleanup_memory
+    from .engine import generate_image, edit_image, cleanup_memory
     from .worker import run_in_worker, run_in_worker_nowait
     from .hardware import get_available_models, MODEL_ID_MAP, normalize_precision
     from .logger import get_logger
@@ -38,7 +40,7 @@ except ImportError:
     # When running directly (e.g., uv run src/zimage/cli.py serve)
     # Add the zimage directory to sys.path and import directly
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from engine import generate_image, cleanup_memory
+    from engine import generate_image, edit_image, cleanup_memory
     from worker import run_in_worker, run_in_worker_nowait
     from hardware import get_available_models, MODEL_ID_MAP, normalize_precision
     from logger import get_logger
@@ -220,6 +222,137 @@ class GenerateResponse(BaseModel):
     precision: str
     model_id: str
     loras: List[LoraInput] = []
+
+
+def _decode_edit_image(data: bytes, label: str) -> Image.Image:
+    """Decode a bounded upload and reject invalid or oversized raster images."""
+    if not data or len(data) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail=f"{label} must be a nonempty image under 20 MB")
+    try:
+        image = Image.open(BytesIO(data))
+        if image.format not in {"PNG", "JPEG", "WEBP"}:
+            raise HTTPException(status_code=400, detail=f"{label} must be PNG, JPEG, or WebP")
+        if image.width * image.height > 16_000_000:
+            raise HTTPException(status_code=400, detail=f"{label} exceeds 16 megapixels")
+        image.load()
+        return ImageOps.exif_transpose(image)
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid {label}") from exc
+
+
+@app.post("/edit", response_model=GenerateResponse)
+async def edit(
+    background_tasks: BackgroundTasks,
+    prompt: str = Form(...),
+    mode: str = Form(...),
+    strength: float = Form(...),
+    steps: int = Form(9),
+    width: int = Form(1024),
+    height: int = Form(1024),
+    seed: Optional[int] = Form(None),
+    precision: str = Form("q8"),
+    loras: str = Form("[]"),
+    source_id: Optional[int] = Form(None),
+    source_image: Optional[UploadFile] = File(None),
+    mask_image: Optional[UploadFile] = File(None),
+):
+    """Generate an img2img or mask-guided inpainting result from one source image."""
+    if mode not in {"img2img", "inpaint"}:
+        raise HTTPException(status_code=400, detail="Mode must be img2img or inpaint")
+    if not prompt.strip():
+        raise HTTPException(status_code=400, detail="Prompt is required")
+    if not 0 < strength <= 1:
+        raise HTTPException(status_code=400, detail="Strength must be greater than 0 and at most 1")
+    config = load_config()
+    if not 1 <= steps <= config.get("max_steps", 50):
+        raise HTTPException(status_code=400, detail="Invalid step count")
+    if int(steps * strength) < 1:
+        raise HTTPException(status_code=400, detail="Strength is too low for the selected step count")
+    if (width < 16 or height < 16 or width % 16 or height % 16 or
+            width > config.get("max_width", 4096) or height > config.get("max_height", 4096)):
+        raise HTTPException(status_code=400, detail="Dimensions must be multiples of 16 within configured limits")
+    try:
+        precision = normalize_precision(precision)
+        lora_inputs = [LoraInput.model_validate(item) for item in json.loads(loras)]
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid precision or LoRA selection") from exc
+    if len(lora_inputs) > 4:
+        raise HTTPException(status_code=400, detail="Maximum 4 LoRAs allowed")
+    if (source_id is None) == (source_image is None):
+        raise HTTPException(status_code=400, detail="Provide one history image or one upload")
+    if mode == "inpaint" and mask_image is None:
+        raise HTTPException(status_code=400, detail="Inpainting requires a mask")
+    if mode == "img2img" and mask_image is not None:
+        raise HTTPException(status_code=400, detail="Img2img does not use a mask")
+
+    parent_id = None
+    source_filename = None
+    if source_id is not None:
+        record = db.get_generation(source_id)
+        if not record or not record.get("filename"):
+            raise HTTPException(status_code=404, detail="Source history item not found")
+        source_path = OUTPUTS_DIR / Path(record["filename"]).name
+        if not source_path.is_file():
+            raise HTTPException(status_code=404, detail="Source image file not found")
+        if source_path.stat().st_size > 20 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Source image exceeds 20 MB")
+        init_image = _decode_edit_image(source_path.read_bytes(), "source image")
+        parent_id = source_id
+    else:
+        init_image = _decode_edit_image(await source_image.read(20 * 1024 * 1024 + 1), "source image")
+
+    mask = None
+    if mask_image is not None:
+        mask = _decode_edit_image(await mask_image.read(20 * 1024 * 1024 + 1), "mask image").convert("L")
+        if mask.size != init_image.size:
+            raise HTTPException(status_code=400, detail="Mask dimensions must match the source image")
+        if not mask.getbbox():
+            raise HTTPException(status_code=400, detail="Paint at least one area in the mask")
+
+    resolved_loras = []
+    db_loras = []
+    for item in lora_inputs:
+        info = db.get_lora_by_filename(item.filename)
+        path = LORAS_DIR / Path(item.filename).name
+        if not info or item.filename != path.name or not path.is_file():
+            raise HTTPException(status_code=400, detail=f"LoRA not found: {item.filename}")
+        resolved_loras.append((str(path.resolve()), item.strength))
+        db_loras.append({"id": info["id"], "strength": item.strength})
+
+    actual_seed = seed if seed is not None else random.randint(0, 2**31 - 1)
+    start_time = time.time()
+    try:
+        image = await run_in_worker(
+            edit_image, prompt=prompt, init_image=init_image, mask_image=mask,
+            strength=strength, steps=steps, width=width, height=height,
+            seed=actual_seed, precision=precision, loras=resolved_loras,
+        )
+    except Exception as exc:
+        logger.exception("Image edit failed")
+        raise HTTPException(status_code=500, detail="Image edit failed") from exc
+
+    if source_image is not None and not history_disabled():
+        inputs_dir = get_data_dir() / "inputs"
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        source_filename = f"{uuid.uuid4().hex}.png"
+        init_image.convert("RGB").save(inputs_dir / source_filename)
+    output_path = save_image(image, prompt, outputs_dir=OUTPUTS_DIR)
+    duration = time.time() - start_time
+    size_kb = output_path.stat().st_size / 1024
+    new_id = record_generation(
+        prompt=prompt, steps=steps, width=image.width, height=image.height,
+        filename=output_path.name, generation_time=duration, file_size_kb=size_kb,
+        model=MODEL_ID_MAP[precision], cfg_scale=0.0, seed=actual_seed,
+        precision=precision, loras=db_loras, parent_id=parent_id,
+        source_filename=source_filename, mode=mode, strength=strength,
+    )
+    background_tasks.add_task(run_in_worker_nowait, cleanup_memory)
+    return {
+        "id": new_id or -1, "image_url": f"/outputs/{quote(output_path.name, safe='')}",
+        "generation_time": round(duration, 2), "width": image.width, "height": image.height,
+        "file_size_kb": round(size_kb, 1), "seed": actual_seed,
+        "precision": precision, "model_id": MODEL_ID_MAP[precision], "loras": lora_inputs,
+    }
 
 @app.get("/models")
 async def get_models():
@@ -607,7 +740,7 @@ async def delete_history_item(item_id: int):
     conn = db._get_db_connection()
     cursor = conn.cursor()
     
-    cursor.execute('SELECT filename FROM generations WHERE id = ?', (item_id,))
+    cursor.execute('SELECT filename, source_filename FROM generations WHERE id = ?', (item_id,))
     row = cursor.fetchone()
     conn.close()
 
@@ -615,6 +748,7 @@ async def delete_history_item(item_id: int):
         raise HTTPException(status_code=404, detail="History item not found")
     
     filename = row['filename']
+    source_filename = row['source_filename']
     file_path = OUTPUTS_DIR / filename
 
     db.delete_generation(item_id)
@@ -625,6 +759,13 @@ async def delete_history_item(item_id: int):
         except OSError as e:
             logger.error(f"Error deleting file {file_path}: {e}")
             raise HTTPException(status_code=500, detail=f"Failed to delete associated image file: {e}")
+
+    if source_filename:
+        source_path = get_data_dir() / "inputs" / Path(source_filename).name
+        try:
+            source_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.error("Could not delete imported source %s: %s", source_path, exc)
     
     return {"message": "History item and associated file deleted successfully"}
 
@@ -723,6 +864,30 @@ async def _process_mcp_streamable_request(
                     "description": "List available image generation models and hardware recommendations",
                     "inputSchema": {"type": "object", "properties": {}}
                 },
+                *[
+                    {
+                        "name": edit_mode,
+                        "description": "Edit an image with Turbo using a history ID or base64 source image" +
+                                       (" and a white-on-black mask" if edit_mode == "inpaint" else ""),
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "prompt": {"type": "string"},
+                                "source_id": {"type": ["integer", "null"]},
+                                "source_image_base64": {"type": ["string", "null"]},
+                                **({"mask_image_base64": {"type": ["string", "null"]}} if edit_mode == "inpaint" else {}),
+                                "strength": {"type": "number", "default": 1.0 if edit_mode == "inpaint" else 0.6},
+                                "steps": {"type": "integer", "default": 9},
+                                "width": {"type": ["integer", "null"]},
+                                "height": {"type": ["integer", "null"]},
+                                "seed": {"type": ["integer", "null"]},
+                                "precision": {"type": "string", "default": "q8", "enum": ["full", "q8", "q4"]},
+                            },
+                            "required": ["prompt"],
+                        },
+                    }
+                    for edit_mode in ("img2img", "inpaint")
+                ],
                 {
                     "name": "list_history",
                     "description": "List recent image generations history",
@@ -751,6 +916,10 @@ async def _process_mcp_streamable_request(
             if tool_name == "generate":
                 # Stream the generate function with progress
                 async for chunk in _handle_generate_tool_streamable(arguments, ctx, request_id):
+                    yield chunk
+
+            elif tool_name in {"img2img", "inpaint"}:
+                async for chunk in _handle_edit_tool_streamable(tool_name, arguments, ctx, request_id):
                     yield chunk
 
             elif tool_name == "list_models":
@@ -921,6 +1090,44 @@ async def _handle_generate_tool_streamable(
             }
         }
         yield error_response
+
+
+async def _handle_edit_tool_streamable(
+    mode: str, arguments: Dict[str, Any], ctx, request_id: Any
+) -> AsyncGenerator[Dict[str, Any], None]:
+    """Expose shared MCP editing tools through the custom Streamable HTTP route."""
+    try:
+        from .mcp_server import _edit_impl
+    except ImportError:
+        from mcp_server import _edit_impl
+    import mcp.types as types
+
+    try:
+        result = await _edit_impl(
+            mode=mode, prompt=arguments.get("prompt"),
+            source_id=arguments.get("source_id"),
+            source_image_base64=arguments.get("source_image_base64"),
+            source_path=None, mask_image_base64=arguments.get("mask_image_base64"),
+            mask_path=None,
+            strength=arguments.get("strength", 1.0 if mode == "inpaint" else 0.6),
+            steps=arguments.get("steps", 9), width=arguments.get("width"),
+            height=arguments.get("height"), seed=arguments.get("seed"),
+            precision=arguments.get("precision", "q8"),
+            transport="streamable_http", ctx=ctx,
+        )
+        content = []
+        for item in result:
+            if isinstance(item, types.TextContent):
+                content.append({"type": "text", "text": item.text})
+            elif isinstance(item, types.ResourceLink):
+                content.append({"type": "resource_link", "name": item.name, "uri": str(item.uri), "mimeType": item.mimeType})
+            elif isinstance(item, types.ImageContent):
+                content.append({"type": "image", "data": item.data, "mimeType": item.mimeType})
+        yield {"jsonrpc": "2.0", "id": request_id, "result": {"content": content}}
+    except Exception as exc:
+        logger.error("MCP %s failed: %s", mode, exc)
+        yield {"jsonrpc": "2.0", "id": request_id,
+               "error": {"code": -32602, "message": str(exc)}}
 
   
 
