@@ -7,13 +7,14 @@ import time
 import os
 import json
 import base64
+import binascii
 import random
 import uuid
 from io import BytesIO
 from urllib.parse import urlsplit
 from urllib.parse import quote
 from pydantic import Field
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image
 
 # Lazy import for yarl to avoid dependency issues
 try:
@@ -27,12 +28,14 @@ try:
     from .storage import save_image, record_generation
     from .logger import get_logger, setup_logging
     from .paths import load_config, history_disabled, get_data_dir, get_outputs_dir
+    from .edit_validation import decode_edit_image, read_edit_path, validate_edit_settings
 except ImportError:
     from hardware import get_available_models, normalize_precision, MODEL_ID_MAP
     import db
     from storage import save_image, record_generation
     from logger import get_logger, setup_logging
     from paths import load_config, history_disabled, get_data_dir, get_outputs_dir
+    from edit_validation import decode_edit_image, read_edit_path, validate_edit_settings
 
 # Lazy imports for heavy dependencies
 def _get_engine():
@@ -65,28 +68,6 @@ def _get_edit_engine():
     except ImportError:
         from engine import edit_image, cleanup_memory
     return edit_image, cleanup_memory
-
-
-def _decode_edit_input(data: bytes, label: str) -> Image.Image:
-    """Decode a bounded PNG, JPEG, or WebP edit input."""
-    if not data or len(data) > 20 * 1024 * 1024:
-        raise ValueError(f"{label} must be under 20 MB")
-    try:
-        with Image.open(BytesIO(data)) as opened:
-            if opened.format not in {"PNG", "JPEG", "WEBP"} or opened.width * opened.height > 16_000_000:
-                raise ValueError(f"{label} must be PNG, JPEG, or WebP under 16 megapixels")
-            return ImageOps.exif_transpose(opened).copy()
-    except (UnidentifiedImageError, OSError) as exc:
-        raise ValueError(f"Invalid {label}") from exc
-
-
-def _read_edit_path(path: Path, label: str) -> bytes:
-    """Read an edit image only after checking its size on disk."""
-    if not path.is_file():
-        raise ValueError(f"{label} not found")
-    if path.stat().st_size > 20 * 1024 * 1024:
-        raise ValueError(f"{label} exceeds 20 MB")
-    return path.read_bytes()
 
 
 def _edit_remote_base_url(ctx: Optional[Context]) -> str:
@@ -144,10 +125,6 @@ async def _edit_impl(
     remote_base_url = _edit_remote_base_url(ctx) if transport != "stdio" else None
 
     config = load_config()
-    if not 1 <= steps <= config.get("max_steps", 50):
-        raise ValueError("Steps exceed configured limits")
-    if not 0 < strength <= 1 or int(steps * strength) < 1:
-        raise ValueError("Strength must be in (0, 1] and allow one denoising step")
     precision = normalize_precision(precision)
 
     parent_id = source_id
@@ -156,32 +133,36 @@ async def _edit_impl(
         if not item or not item.get("filename"):
             raise ValueError(f"History item {source_id} not found")
         source_file = get_outputs_dir() / Path(item["filename"]).name
-        source_bytes = _read_edit_path(source_file, "History image file")
+        source_bytes = read_edit_path(source_file, "History image file")
     elif source_path is not None:
-        source_bytes = _read_edit_path(Path(source_path).expanduser(), "Source image")
+        source_bytes = read_edit_path(Path(source_path).expanduser(), "Source image")
     else:
         if len(source_image_base64) > 28 * 1024 * 1024:
             raise ValueError("Source image is too large")
-        source_bytes = base64.b64decode(source_image_base64, validate=True)
-    init_image = _decode_edit_input(source_bytes, "source image")
+        try:
+            source_bytes = base64.b64decode(source_image_base64, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Source image must be valid base64") from exc
+    init_image = decode_edit_image(source_bytes, "source image")
 
     mask = None
     if mode == "inpaint":
         if mask_path is not None:
-            mask_bytes = _read_edit_path(Path(mask_path).expanduser(), "Mask image")
+            mask_bytes = read_edit_path(Path(mask_path).expanduser(), "Mask image")
         else:
             if len(mask_image_base64) > 28 * 1024 * 1024:
                 raise ValueError("Mask image is too large")
-            mask_bytes = base64.b64decode(mask_image_base64, validate=True)
-        mask = _decode_edit_input(mask_bytes, "mask image").convert("L")
+            try:
+                mask_bytes = base64.b64decode(mask_image_base64, validate=True)
+            except binascii.Error as exc:
+                raise ValueError("Mask image must be valid base64") from exc
+        mask = decode_edit_image(mask_bytes, "mask image").convert("L")
         if mask.size != init_image.size or not mask.getbbox():
             raise ValueError("Mask must match source dimensions and contain a white area")
 
     width = width or max(16, round(init_image.width / 16) * 16)
     height = height or max(16, round(init_image.height / 16) * 16)
-    if (width < 16 or height < 16 or width % 16 or height % 16 or
-            width > config.get("max_width", 4096) or height > config.get("max_height", 4096)):
-        raise ValueError("Dimensions must be multiples of 16 within configured limits")
+    validate_edit_settings(strength, steps, width, height, config)
 
     actual_seed = seed if seed is not None else random.randint(0, 2**31 - 1)
     edit_image, cleanup_memory = _get_edit_engine()

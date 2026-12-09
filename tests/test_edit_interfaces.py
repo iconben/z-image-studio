@@ -38,6 +38,42 @@ def test_cli_inpaint_uses_shared_engine(tmp_path):
     assert edit.call_args.kwargs["width"] == 32
 
 
+@pytest.mark.parametrize("change", [
+    {"strength": 0.05}, {"steps": 0}, {"width": 33}, {"mode": "inpaint"},
+])
+def test_cli_rejects_invalid_edit_before_inference(tmp_path, change):
+    """CLI validation errors exit cleanly without loading the editing pipeline."""
+    source = tmp_path / "source.png"
+    source.write_bytes(png())
+    args = SimpleNamespace(
+        mode="img2img", prompt="new style", source=source, source_id=None,
+        mask=None, strength=0.6, steps=9, width=32, height=32, seed=42,
+        precision="q8", lora=[], output=None, no_history=True,
+    )
+    for key, value in change.items():
+        setattr(args, key, value)
+    with patch.object(engine, "edit_image") as edit, pytest.raises(SystemExit) as exited:
+        cli.run_edit(args)
+    assert exited.value.code == 1
+    edit.assert_not_called()
+
+
+def test_cli_decompression_bomb_exits_cleanly(tmp_path, monkeypatch):
+    """A Pillow decompression bomb must not escape as a CLI traceback."""
+    source = tmp_path / "source.png"
+    source.write_bytes(png())
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
+    args = SimpleNamespace(
+        mode="img2img", prompt="new style", source=source, source_id=None,
+        mask=None, strength=0.6, steps=9, width=32, height=32, seed=42,
+        precision="q8", lora=[], output=None, no_history=True,
+    )
+    with patch.object(engine, "edit_image") as edit, pytest.raises(SystemExit) as exited:
+        cli.run_edit(args)
+    assert exited.value.code == 1
+    edit.assert_not_called()
+
+
 def test_mcp_transport_ignores_non_http_context():
     """A stdio MCP request object must not be mistaken for an HTTP request."""
     context = SimpleNamespace(request_context=SimpleNamespace(request=object()))
@@ -82,6 +118,42 @@ async def test_mcp_inpaint_accepts_base64_and_returns_image(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change,match", [
+    ({"prompt": " "}, "Prompt is required"),
+    ({"source_image_base64": "!!!"}, "base64"),
+    ({"strength": 0.05}, "Strength must"),
+    ({"width": 33}, "Dimensions must"),
+    ({"mode": "inpaint"}, "mask"),
+])
+async def test_mcp_rejects_invalid_edit_before_inference(change, match):
+    """MCP rejects invalid requests without loading the editing pipeline."""
+    params = dict(
+        mode="img2img", prompt="new style", source_id=None,
+        source_image_base64=base64.b64encode(png()).decode(), source_path=None,
+        mask_image_base64=None, mask_path=None, strength=0.6, steps=9,
+        width=32, height=32, seed=42, precision="q8", transport="stdio", ctx=None,
+    )
+    params.update(change)
+    with patch.object(mcp_server, "_get_edit_engine") as engine_loader, pytest.raises(ValueError, match=match):
+        await mcp_server._edit_impl(**params)
+    engine_loader.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_mcp_decompression_bomb_returns_validation_error(monkeypatch):
+    """A bomb in a base64 input becomes a client validation error."""
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
+    with patch.object(mcp_server, "_get_edit_engine") as engine_loader, pytest.raises(ValueError, match="Invalid source image"):
+        await mcp_server._edit_impl(
+            mode="img2img", prompt="new style", source_id=None,
+            source_image_base64=base64.b64encode(png()).decode(), source_path=None,
+            mask_image_base64=None, mask_path=None, strength=0.6, steps=9,
+            width=32, height=32, seed=42, precision="q8", transport="stdio", ctx=None,
+        )
+    engine_loader.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_streamable_http_lists_and_routes_edit_tools():
     """The custom HTTP MCP endpoint exposes both edits as callable tools."""
     request = MagicMock()
@@ -101,3 +173,15 @@ async def test_streamable_http_lists_and_routes_edit_tools():
         )]
     assert called[0]["result"]["content"] == []
     assert handler.call_args.args[0] == "img2img"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,code", [(ValueError("bad input"), -32602),
+                                         (RuntimeError("worker crashed"), -32603)])
+async def test_streamable_edit_distinguishes_client_and_worker_errors(error, code):
+    """Custom HTTP MCP reports validation and server failures separately."""
+    with patch.object(mcp_server, "_edit_impl", side_effect=error):
+        responses = [item async for item in server._handle_edit_tool_streamable(
+            "img2img", {"prompt": "new style"}, None, 1,
+        )]
+    assert responses[0]["error"]["code"] == code

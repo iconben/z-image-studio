@@ -34,6 +34,7 @@ try:
                 history_disabled,
             )
             from zimage.logger import get_logger, setup_logging
+            from zimage.edit_validation import decode_edit_image, read_edit_path, validate_edit_settings
         except ImportError:
             # Fallback if zimage package is not found (e.g. flattened)
             import db
@@ -49,6 +50,7 @@ try:
                 history_disabled,
             )
             from logger import get_logger, setup_logging
+            from edit_validation import decode_edit_image, read_edit_path, validate_edit_settings
     elif __package__:
         from . import db
         from . import migrations
@@ -63,6 +65,7 @@ try:
             history_disabled,
         )
         from .logger import get_logger, setup_logging
+        from .edit_validation import decode_edit_image, read_edit_path, validate_edit_settings
     else:
         # Allow running as a script directly (e.g. python src/zimage/cli.py)
         sys.path.append(str(Path(__file__).parent))
@@ -79,6 +82,7 @@ try:
             history_disabled,
         )
         from logger import get_logger, setup_logging
+        from edit_validation import decode_edit_image, read_edit_path, validate_edit_settings
 except ImportError:
     # Fallback for direct execution and flattened layouts.
     sys.path.append(str(Path(__file__).parent))
@@ -95,6 +99,7 @@ except ImportError:
         history_disabled,
     )
     from logger import get_logger, setup_logging
+    from edit_validation import decode_edit_image, read_edit_path, validate_edit_settings
 
 # Directory Configuration
 ensure_initial_setup()
@@ -537,8 +542,6 @@ def run_generation(args):
 
 def run_edit(args):
     """Run img2img or inpainting from a local image or a history ID."""
-    from PIL import Image, ImageOps, UnidentifiedImageError
-
     try:
         if __package__:
             from .engine import edit_image
@@ -556,11 +559,7 @@ def run_edit(args):
             raise ValueError("--mask requires --mode inpaint")
         if args.strength is None:
             args.strength = 1.0 if mode == "inpaint" else 0.6
-        if not 0 < args.strength <= 1 or int(args.steps * args.strength) < 1:
-            raise ValueError("Strength must be in (0, 1] and allow at least one denoising step")
         config = load_config()
-        if not 1 <= args.steps <= config.get("max_steps", 50):
-            raise ValueError("Steps exceed configured limits")
 
         parent_id = args.source_id
         source_path = Path(args.source) if args.source else None
@@ -569,36 +568,20 @@ def run_edit(args):
             if not item or not item.get("filename"):
                 raise ValueError(f"History item {parent_id} not found")
             source_path = OUTPUTS_DIR / Path(item["filename"]).name
-        if not source_path.is_file():
-            raise ValueError(f"Source image not found: {source_path}")
-        if source_path.stat().st_size > 20 * 1024 * 1024:
-            raise ValueError("Source image exceeds 20 MB")
-
-        with Image.open(source_path) as opened:
-            if opened.format not in {"PNG", "JPEG", "WEBP"} or opened.width * opened.height > 16_000_000:
-                raise ValueError("Source must be PNG, JPEG, or WebP under 16 megapixels")
-            init_image = ImageOps.exif_transpose(opened).convert("RGB")
+        init_image = decode_edit_image(read_edit_path(source_path, "Source image"), "Source image").convert("RGB")
         mask = None
         if mode == "inpaint":
             if not args.mask:
                 raise ValueError("Inpainting requires --mask")
-            if args.mask.stat().st_size > 20 * 1024 * 1024:
-                raise ValueError("Mask image exceeds 20 MB")
-            with Image.open(args.mask) as opened:
-                if opened.format not in {"PNG", "JPEG", "WEBP"} or opened.width * opened.height > 16_000_000:
-                    raise ValueError("Mask must be PNG, JPEG, or WebP under 16 megapixels")
-                oriented_mask = ImageOps.exif_transpose(opened)
-                if oriented_mask.size != init_image.size:
-                    raise ValueError("Mask must be PNG, JPEG, or WebP and match source dimensions")
-                mask = oriented_mask.convert("L")
+            mask = decode_edit_image(read_edit_path(args.mask, "Mask image"), "Mask image").convert("L")
+            if mask.size != init_image.size:
+                raise ValueError("Mask dimensions must match the source image")
             if not mask.getbbox():
                 raise ValueError("Mask must contain a white area")
 
         width = args.width or max(16, round(init_image.width / 16) * 16)
         height = args.height or max(16, round(init_image.height / 16) * 16)
-        if (width < 16 or height < 16 or width % 16 or height % 16 or
-                width > config.get("max_width", 4096) or height > config.get("max_height", 4096)):
-            raise ValueError("Dimensions must be multiples of 16 within configured limits")
+        validate_edit_settings(args.strength, args.steps, width, height, config)
 
         loras = []
         db_loras = []
@@ -647,7 +630,7 @@ def run_edit(args):
                 source_filename=source_filename, mode=mode, strength=args.strength,
             )
         print(str(final_path))
-    except (ValueError, OSError, UnidentifiedImageError) as exc:
+    except (ValueError, OSError) as exc:
         log_error(str(exc))
         raise SystemExit(1) from exc
 

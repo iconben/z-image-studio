@@ -4,10 +4,11 @@ from io import BytesIO
 import sqlite3
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from zimage import engine, migrations, server
+from zimage import db, edit_validation, engine, migrations, server
 
 
 def png_bytes(color: str = "black") -> bytes:
@@ -35,6 +36,26 @@ def test_edit_engine_uses_mask_aware_pipeline():
     pipeline.assert_called_once_with(**base.components)
     assert task.call_args.kwargs["mask_image"].mode == "L"
     assert result.size == (32, 32)
+
+
+def test_edit_engine_remaps_lora_keys_for_transformer():
+    """Edit LoRAs convert checkpoint keys before loading adapters."""
+    base = MagicMock()
+    base.components = {"transformer": object()}
+    base.device = "cpu"
+    task = MagicMock()
+    task.return_value.images = [Image.new("RGB", (32, 32))]
+    with patch.object(engine, "load_pipeline", return_value=base), \
+            patch.object(engine, "ZImageImg2ImgPipeline", return_value=task), \
+            patch.object(engine, "load_file", return_value={"diffusion_model.block.weight": object()}), \
+            patch.object(engine, "cleanup_memory"):
+        engine.edit_image(
+            prompt="new style", init_image=Image.new("RGB", (32, 32)),
+            mask_image=None, strength=0.6, steps=9, width=32, height=32,
+            seed=42, loras=[("style.safetensors", 0.8)],
+        )
+    keys = task.transformer.load_lora_adapter.call_args.args[0]
+    assert set(keys) == {"transformer.block.weight"}
 
 
 def test_edit_engine_recovers_from_compile_shape_error():
@@ -70,6 +91,110 @@ def test_edit_endpoint_rejects_missing_mask_before_inference():
         }, files={"source_image": ("source.png", png_bytes(), "image/png")})
     assert response.status_code == 400
     worker.assert_not_called()
+
+
+@pytest.mark.parametrize("change,expected", [
+    ({"prompt": " "}, "Prompt is required"),
+    ({"mode": "unknown"}, "Mode must"),
+    ({"strength": "0"}, "Strength must"),
+    ({"strength": "0.05"}, "Strength must"),
+    ({"steps": "0"}, "Steps exceed"),
+    ({"width": "33"}, "Dimensions must"),
+    ({"precision": "invalid"}, "Invalid precision"),
+])
+def test_edit_endpoint_rejects_invalid_settings_before_inference(change, expected):
+    """Bad edit settings fail before a model worker is called."""
+    data = {"prompt": "new style", "mode": "img2img", "strength": "0.6",
+            "steps": "9", "width": "32", "height": "32"}
+    data.update(change)
+    with patch.object(server, "run_in_worker") as worker:
+        response = TestClient(server.app).post(
+            "/edit", data=data,
+            files={"source_image": ("source.png", png_bytes(), "image/png")},
+        )
+    assert response.status_code == 400
+    assert expected in response.json()["detail"]
+    worker.assert_not_called()
+
+
+@pytest.mark.parametrize("payload,limit,expected", [
+    (b"", None, "nonempty"),
+    (b"not an image", None, "Invalid"),
+    (b"x" * 100, 50, "under 20 MB"),
+])
+def test_edit_endpoint_rejects_bad_uploads_before_inference(monkeypatch, payload, limit, expected):
+    """Empty, oversized, and undecodable uploads never reach inference."""
+    if limit is not None:
+        monkeypatch.setattr(edit_validation, "MAX_EDIT_BYTES", limit)
+        monkeypatch.setattr(server, "MAX_EDIT_BYTES", limit)
+    with patch.object(server, "run_in_worker") as worker:
+        response = TestClient(server.app).post(
+            "/edit", data={"prompt": "new style", "mode": "img2img", "strength": "0.6",
+                           "width": "32", "height": "32"},
+            files={"source_image": ("source.png", payload, "application/octet-stream")},
+        )
+    assert response.status_code == 400
+    assert expected in response.json()["detail"]
+    worker.assert_not_called()
+
+
+def test_edit_image_rejects_format_pixel_limit_and_decompression_bomb(monkeypatch):
+    """Shared decoder enforces format and pixel limits and catches Pillow bombs."""
+    buffer = BytesIO()
+    Image.new("RGB", (32, 32)).save(buffer, format="BMP")
+    with pytest.raises(ValueError, match="PNG, JPEG, or WebP"):
+        edit_validation.decode_edit_image(buffer.getvalue(), "source")
+    monkeypatch.setattr(edit_validation, "MAX_EDIT_PIXELS", 500)
+    with pytest.raises(ValueError, match="16 megapixels"):
+        edit_validation.decode_edit_image(png_bytes(), "source")
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
+    with pytest.raises(ValueError, match="Invalid source"):
+        edit_validation.decode_edit_image(png_bytes(), "source")
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("format", "PNG, JPEG, or WebP"),
+    ("pixels", "16 megapixels"),
+    ("bomb", "Invalid source image"),
+])
+def test_edit_endpoint_rejects_unsafe_images_before_inference(monkeypatch, kind, expected):
+    """The public upload path applies format, pixel, and bomb guards."""
+    payload = png_bytes()
+    if kind == "format":
+        buffer = BytesIO()
+        Image.new("RGB", (32, 32)).save(buffer, format="BMP")
+        payload = buffer.getvalue()
+    elif kind == "pixels":
+        monkeypatch.setattr(edit_validation, "MAX_EDIT_PIXELS", 500)
+    else:
+        monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
+    with patch.object(server, "run_in_worker") as worker:
+        response = TestClient(server.app).post(
+            "/edit", data={"prompt": "new style", "mode": "img2img", "strength": "0.6",
+                           "width": "32", "height": "32"},
+            files={"source_image": ("source.png", payload, "application/octet-stream")},
+        )
+    assert response.status_code == 400
+    assert expected in response.json()["detail"]
+    worker.assert_not_called()
+
+
+def test_generation_insert_round_trips_on_real_database(tmp_path):
+    """The full INSERT persists edit lineage and preserves a text generation."""
+    database = tmp_path / "history.db"
+    with patch.object(db, "DB_PATH", database), patch.object(migrations, "DB_PATH", database):
+        migrations.init_db()
+        parent = db.add_generation("original", 9, 32, 32, "original.png", 1.0, 1.0)
+        child = db.add_generation("edited", 9, 32, 32, "edited.png", 1.0, 1.0,
+                                  parent_id=parent, source_filename="source.png",
+                                  mode="img2img", strength=0.6)
+        assert db.get_generation(parent)["mode"] == "txt2img"
+        edited = db.get_generation(child)
+        assert (edited["parent_id"], edited["source_filename"], edited["mode"], edited["strength"]) == (
+            parent, "source.png", "img2img", 0.6)
+        with db._get_db_connection() as connection:
+            connection.execute("DELETE FROM generations WHERE id = ?", (parent,))
+        assert db.get_generation(child)["parent_id"] is None
 
 
 def test_edit_endpoint_records_source_and_mode(tmp_path):

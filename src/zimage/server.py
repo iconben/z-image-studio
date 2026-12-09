@@ -16,8 +16,7 @@ import sys
 import uuid
 import random
 import json
-from io import BytesIO
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image
 # Handle both module execution and direct execution scenarios
 try:
     from .engine import generate_image, edit_image, cleanup_memory
@@ -28,6 +27,7 @@ try:
     from .mcp_server import get_sse_app
     from . import db
     from . import migrations
+    from .edit_validation import MAX_EDIT_BYTES, decode_edit_image, read_edit_path, validate_edit_settings
     from .paths import (
         ensure_initial_setup,
         get_data_dir,
@@ -48,6 +48,7 @@ except ImportError:
     from mcp_server import get_sse_app
     import db
     import migrations
+    from edit_validation import MAX_EDIT_BYTES, decode_edit_image, read_edit_path, validate_edit_settings
     from paths import (
         ensure_initial_setup,
         get_data_dir,
@@ -224,22 +225,6 @@ class GenerateResponse(BaseModel):
     loras: List[LoraInput] = []
 
 
-def _decode_edit_image(data: bytes, label: str) -> Image.Image:
-    """Decode a bounded upload and reject invalid or oversized raster images."""
-    if not data or len(data) > 20 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail=f"{label} must be a nonempty image under 20 MB")
-    try:
-        image = Image.open(BytesIO(data))
-        if image.format not in {"PNG", "JPEG", "WEBP"}:
-            raise HTTPException(status_code=400, detail=f"{label} must be PNG, JPEG, or WebP")
-        if image.width * image.height > 16_000_000:
-            raise HTTPException(status_code=400, detail=f"{label} exceeds 16 megapixels")
-        image.load()
-        return ImageOps.exif_transpose(image)
-    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid {label}") from exc
-
-
 @app.post("/edit", response_model=GenerateResponse)
 async def edit(
     background_tasks: BackgroundTasks,
@@ -261,16 +246,11 @@ async def edit(
         raise HTTPException(status_code=400, detail="Mode must be img2img or inpaint")
     if not prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt is required")
-    if not 0 < strength <= 1:
-        raise HTTPException(status_code=400, detail="Strength must be greater than 0 and at most 1")
     config = load_config()
-    if not 1 <= steps <= config.get("max_steps", 50):
-        raise HTTPException(status_code=400, detail="Invalid step count")
-    if int(steps * strength) < 1:
-        raise HTTPException(status_code=400, detail="Strength is too low for the selected step count")
-    if (width < 16 or height < 16 or width % 16 or height % 16 or
-            width > config.get("max_width", 4096) or height > config.get("max_height", 4096)):
-        raise HTTPException(status_code=400, detail="Dimensions must be multiples of 16 within configured limits")
+    try:
+        validate_edit_settings(strength, steps, width, height, config)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         precision = normalize_precision(precision)
         lora_inputs = [LoraInput.model_validate(item) for item in json.loads(loras)]
@@ -294,16 +274,23 @@ async def edit(
         source_path = OUTPUTS_DIR / Path(record["filename"]).name
         if not source_path.is_file():
             raise HTTPException(status_code=404, detail="Source image file not found")
-        if source_path.stat().st_size > 20 * 1024 * 1024:
-            raise HTTPException(status_code=400, detail="Source image exceeds 20 MB")
-        init_image = _decode_edit_image(source_path.read_bytes(), "source image")
+        try:
+            init_image = decode_edit_image(read_edit_path(source_path, "source image"), "source image")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         parent_id = source_id
     else:
-        init_image = _decode_edit_image(await source_image.read(20 * 1024 * 1024 + 1), "source image")
+        try:
+            init_image = decode_edit_image(await source_image.read(MAX_EDIT_BYTES + 1), "source image")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     mask = None
     if mask_image is not None:
-        mask = _decode_edit_image(await mask_image.read(20 * 1024 * 1024 + 1), "mask image").convert("L")
+        try:
+            mask = decode_edit_image(await mask_image.read(MAX_EDIT_BYTES + 1), "mask image").convert("L")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if mask.size != init_image.size:
             raise HTTPException(status_code=400, detail="Mask dimensions must match the source image")
         if not mask.getbbox():
@@ -1124,10 +1111,14 @@ async def _handle_edit_tool_streamable(
             elif isinstance(item, types.ImageContent):
                 content.append({"type": "image", "data": item.data, "mimeType": item.mimeType})
         yield {"jsonrpc": "2.0", "id": request_id, "result": {"content": content}}
-    except Exception as exc:
+    except ValueError as exc:
         logger.error("MCP %s failed: %s", mode, exc)
         yield {"jsonrpc": "2.0", "id": request_id,
                "error": {"code": -32602, "message": str(exc)}}
+    except Exception as exc:
+        logger.exception("MCP %s failed", mode)
+        yield {"jsonrpc": "2.0", "id": request_id,
+               "error": {"code": -32603, "message": "Image edit failed"}}
 
   
 

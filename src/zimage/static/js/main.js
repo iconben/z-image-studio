@@ -2473,6 +2473,7 @@ async function deleteHistoryItem(itemId) {
                         else fields.set('source_image', sourceFileInput.files[0] || editSourceBlob, 'source.png');
                         if (imageMode.value === 'inpaint') {
                             const blob = await maskEditor.toBlob();
+                            if (!blob) throw new Error('Could not export the mask image');
                             fields.set('mask_image', blob, 'mask.png');
                         }
                         endpoint = '/edit';

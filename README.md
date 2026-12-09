@@ -415,6 +415,8 @@ zimg serve --disable-mcp   # Disable all MCP endpoints
 
 Available tools: `generate`, `img2img`, `inpaint`, `list_models`, and `list_history`. Logs are routed to stderr to keep MCP stdio clean. Editing tools accept one `source_id`, `source_image_base64`, or (stdio only) `source_path`. Inpainting also requires `mask_image_base64` or (stdio only) `mask_path`.
 
+For remote editing behind a proxy, set `ZIMAGE_BASE_URL` to the public URL. Without it, edit result links use the request's `Host` or `X-Forwarded-Host` header, so the proxy must supply trusted headers.
+
 #### Connecting an AI agent (e.g., Claude Desktop) to `zimg-mcp`
 1. Ensure dependencies are installed (`uv sync`) and that `zimg-mcp` is on PATH (installed via `uv tool install .` or run locally via `uv run zimg-mcp`).
 2. In Claude Desktop (or any MCP-aware client), add a local mcp server entry like:

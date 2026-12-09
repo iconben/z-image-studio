@@ -497,6 +497,8 @@ def edit_image(
             log_warn("torch.compile failed during edit; retrying with uncompiled transformer")
             if adapters:
                 pipe.transformer.unload_lora()
+            # Disable compilation for the cached pipeline after a shape failure;
+            # subsequent edits and generations reuse the working transformer.
             base_pipe.transformer = _cached_original_transformer
             _is_using_compiled_transformer = False
             pipe = pipeline_type(**base_pipe.components)
