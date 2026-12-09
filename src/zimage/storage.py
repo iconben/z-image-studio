@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import time
+import uuid
 from typing import Optional, List, Dict, Any
 
 try:
@@ -37,7 +38,7 @@ def save_image(image, prompt: str, outputs_dir: Optional[str | Path] = None, ext
 
     safe_prompt = sanitize_prompt(prompt)
     timestamp = int(time.time())
-    filename = f"{safe_prompt}_{timestamp}.{ext_normalized}"
+    filename = f"{safe_prompt}_{timestamp}_{uuid.uuid4().hex[:8]}.{ext_normalized}"
     output_path = base_dir / filename
 
     # Defensive: Ensure output_path is within base_dir
@@ -67,6 +68,10 @@ def record_generation(
     seed: Optional[int],
     cfg_scale: float = 0.0,
     loras: Optional[List[Dict[str, Any]]] = None,
+    parent_id: Optional[int] = None,
+    source_filename: Optional[str] = None,
+    mode: str = "txt2img",
+    strength: Optional[float] = None,
 ):
     """
     Persist a generation record to the DB. Best-effort with logging.
@@ -91,6 +96,10 @@ def record_generation(
             status="succeeded",
             precision=precision,
             loras=loras,
+            parent_id=parent_id,
+            source_filename=source_filename,
+            mode=mode,
+            strength=strength,
         )
     except Exception as e:  # pragma: no cover
         logger.error(f"Failed to record generation to DB: {e}")

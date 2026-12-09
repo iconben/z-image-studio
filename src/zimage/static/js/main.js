@@ -1,3 +1,5 @@
+import { MaskEditor } from './mask-editor.js';
+
 (async function initApp() {
     console.log("Z-Image Studio: Starting initialization...");
 
@@ -17,6 +19,17 @@
         const stepsInput = document.getElementById('steps');
         const stepsVal = document.getElementById('stepsVal');
         const generateBtn = document.getElementById('generateBtn');
+        const imageMode = document.getElementById('imageMode');
+        const editControls = document.getElementById('editControls');
+        const sourceFileInput = document.getElementById('editSourceFile');
+        const sourceStatus = document.getElementById('editSourceStatus');
+        const sourcePreview = document.getElementById('editSourcePreview');
+        const editCanvasWrap = document.getElementById('editCanvasWrap');
+        const maskControls = document.getElementById('maskControls');
+        const editStrength = document.getElementById('editStrength');
+        const editStrengthValue = document.getElementById('editStrengthValue');
+        const editPreviewBtn = document.getElementById('editPreviewBtn');
+        const maskEditor = new MaskEditor(document.getElementById('editMaskCanvas'));
         const previewContainer = document.getElementById('previewContainer');
         const resultInfo = document.getElementById('resultInfo');
         const downloadBtn = document.getElementById('downloadBtn') || document.getElementById('downloadBtnMobile');
@@ -175,6 +188,87 @@
         let pendingLora = null;
         let currentImageFilename = null;
         let currentImageUrl = null;
+        let currentImageId = null;
+        let editSourceId = null;
+        let editSourceBlob = null;
+        let sourceObjectUrl = null;
+
+        /** Show controls belonging to the selected generation mode. */
+        function updateEditMode() {
+            const editing = imageMode.value !== 'txt2img';
+            editControls.classList.toggle('d-none', !editing);
+            maskControls.classList.toggle('d-none', imageMode.value !== 'inpaint');
+            maskEditor.canvas.style.pointerEvents = imageMode.value === 'inpaint' ? 'auto' : 'none';
+            generateBtn.textContent = editing
+                ? (translations[currentLanguage]?.edit_generate_btn || 'Generate edit')
+                : (translations[currentLanguage]?.generate_btn || 'Generate Image');
+        }
+
+        /** Set the selected source shown under the mask canvas. */
+        function showEditSource(url, description) {
+            if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl);
+            sourceObjectUrl = url.startsWith('blob:') ? url : null;
+            sourcePreview.onload = () => {
+                maskEditor.reset(sourcePreview.naturalWidth, sourcePreview.naturalHeight);
+                // Start edits at the source resolution; users can adjust it afterward.
+                widthInput.value = Math.min(4096, Math.max(16, Math.round(sourcePreview.naturalWidth / 16) * 16));
+                heightInput.value = Math.min(4096, Math.max(16, Math.round(sourcePreview.naturalHeight / 16) * 16));
+                editCanvasWrap.classList.remove('d-none');
+            };
+            sourcePreview.src = url;
+            sourceStatus.textContent = description;
+        }
+
+        /** Start an edit from an existing history entry. */
+        function editHistoryItem(item) {
+            loadFromHistory(item);
+            editSourceId = item.id;
+            editSourceBlob = null;
+            sourceFileInput.value = '';
+            showEditSource(`/outputs/${encodeURIComponent(item.filename)}`, item.filename);
+            imageMode.value = 'img2img';
+            updateEditMode();
+            form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+
+        imageMode.addEventListener('change', updateEditMode);
+        sourceFileInput.addEventListener('change', () => {
+            const file = sourceFileInput.files[0];
+            editSourceId = null;
+            editSourceBlob = null;
+            if (file) showEditSource(URL.createObjectURL(file), file.name);
+            else {
+                editCanvasWrap.classList.add('d-none');
+                maskEditor.clear();
+            }
+        });
+        editStrength.addEventListener('input', () => {
+            editStrengthValue.textContent = Number(editStrength.value).toFixed(2);
+        });
+        document.getElementById('editBrushSize').addEventListener('input', event => {
+            maskEditor.brushSize = Number(event.target.value);
+        });
+        document.getElementById('editMaskUndo').addEventListener('click', () => maskEditor.undo());
+        document.getElementById('editMaskClear').addEventListener('click', () => maskEditor.clear());
+        editPreviewBtn.addEventListener('click', async () => {
+            if (currentImageId) {
+                editSourceId = currentImageId;
+                editSourceBlob = null;
+                sourceFileInput.value = '';
+            } else if (currentImageUrl) {
+                const response = await fetch(currentImageUrl);
+                if (!response.ok) return;
+                editSourceBlob = await response.blob();
+                editSourceId = null;
+                sourceFileInput.value = '';
+            }
+            if (!editSourceId && !editSourceBlob) return;
+            showEditSource(editSourceBlob ? URL.createObjectURL(editSourceBlob) : currentImageUrl, currentImageFilename);
+            imageMode.value = 'img2img';
+            updateEditMode();
+            form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+        editPreviewBtn.disabled = true;
         let shareBtnMobile, copyBtnMobile; // Declare mobile buttons early to avoid hoisting issues
 
         // --- Search state management (matches API parameter names) ---
@@ -590,6 +684,8 @@
             
             if (generateBtn && generateBtn.disabled && t.generating_btn) {
                 generateBtn.textContent = t.generating_btn;
+            } else {
+                updateEditMode();
             }
         }
 
@@ -1513,6 +1609,10 @@ async function deleteHistoryItem(itemId) {
                 const date = formatSmartDate(item.created_at, translations, currentLanguage);
                 const shortPrompt = item.prompt.length > 60 ? item.prompt.substring(0, 60) + '...' : item.prompt;
                 const imageUrl = `/outputs/${item.filename}`;
+                const modeLabel = item.mode && item.mode !== 'txt2img'
+                    ? (translations[currentLanguage][`mode_${item.mode}`] || item.mode)
+                    : '';
+                const lineageLabel = item.parent_id ? ` · #${item.parent_id}` : '';
                 
                 const itemHtml = `
                     <a href="#" class="list-group-item list-group-item-action d-flex gap-3 py-3 history-item-link">
@@ -1522,7 +1622,11 @@ async function deleteHistoryItem(itemId) {
                             <p class="mb-0 opacity-75 small">${item.width}x${item.height} · ${formatFileSize(item.file_size_kb, currentLanguage, translations)}</p>
                             <small class="text-muted" style="line-height: 0.9rem">${date}</small>
                             <small class="text-muted" style="line-height: 0.9rem">${formatValueWithOneDecimal(item.generation_time)}s · ${item.precision} · ${item.steps} steps</small>
+                            ${modeLabel ? `<small class="text-muted">${modeLabel}${lineageLabel}</small>` : ''}
                         </div>
+                        <button class="btn btn-sm btn-outline-primary edit-history-item" data-id="${item.id}" title="${translations[currentLanguage].edit_btn || 'Edit'}">
+                            <i class="bi bi-brush"></i>
+                        </button>
                         <button class="btn btn-sm btn-outline-secondary ms-auto delete-history-item" data-id="${item.id}" title="${translations[currentLanguage].delete_btn_tooltip}" data-bs-toggle="tooltip" data-bs-placement="top">
                             <i class="bi bi-trash"></i>
                         </button>
@@ -1536,10 +1640,16 @@ async function deleteHistoryItem(itemId) {
                     const el = temp.firstElementChild;
                     
                     el.onclick = (e) => {
-                        if (!e.target.closest('.delete-history-item')) {
+                        if (!e.target.closest('.delete-history-item, .edit-history-item')) {
                             e.preventDefault();
                             loadFromHistory(item);
                         }
+                    };
+
+                    el.querySelector('.edit-history-item').onclick = e => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        editHistoryItem(item);
                     };
 
                     const delBtn = el.querySelector('.delete-history-item');
@@ -1881,6 +1991,8 @@ async function deleteHistoryItem(itemId) {
         }
 
         function loadFromHistory(item) {
+            currentImageId = item.id;
+            editPreviewBtn.disabled = false;
             
             // Stash current state
             if (isDirty) {
@@ -2338,15 +2450,43 @@ async function deleteHistoryItem(itemId) {
                 };
 
                 try {
-                    const response = await fetch('/generate', {
+                    let endpoint = '/generate';
+                    let requestOptions = {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify(payload)
-                    });
+                    };
+                    if (imageMode.value !== 'txt2img') {
+                        if (!editSourceId && !sourceFileInput.files.length && !editSourceBlob) {
+                            throw new Error(t.edit_source_required || 'Choose a source image');
+                        }
+                        if (imageMode.value === 'inpaint' && !maskEditor.hasPaint) {
+                            throw new Error(t.edit_mask_required || 'Paint an area to replace');
+                        }
+                        const fields = new FormData();
+                        for (const [key, value] of Object.entries(payload)) {
+                            fields.append(key, key === 'loras' ? JSON.stringify(value) : String(value));
+                        }
+                        fields.set('mode', imageMode.value);
+                        fields.set('strength', editStrength.value);
+                        if (editSourceId) fields.set('source_id', String(editSourceId));
+                        else fields.set('source_image', sourceFileInput.files[0] || editSourceBlob, 'source.png');
+                        if (imageMode.value === 'inpaint') {
+                            const blob = await maskEditor.toBlob();
+                            if (!blob) throw new Error('Could not export the mask image');
+                            fields.set('mask_image', blob, 'mask.png');
+                        }
+                        endpoint = '/edit';
+                        requestOptions = { method: 'POST', body: fields };
+                    }
+                    const response = await fetch(endpoint, requestOptions);
 
                     clearInterval(timerInterval);
 
-                    if (!response.ok) throw new Error('Generation failed');
+                    if (!response.ok) {
+                        const error = await response.json().catch(() => ({}));
+                        throw new Error(error.detail || 'Generation failed');
+                    }
 
                     const data = await response.json();
                     
@@ -2367,6 +2507,8 @@ async function deleteHistoryItem(itemId) {
                             // Update current image info for sharing
                             currentImageFilename = filename;
                             currentImageUrl = data.image_url;
+                            currentImageId = data.id > 0 ? data.id : null;
+                            editPreviewBtn.disabled = false;
                             
                             // Enable share/copy buttons now that we have an image
                             updateShareButtonState();

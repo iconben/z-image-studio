@@ -7,9 +7,14 @@ import time
 import os
 import json
 import base64
+import binascii
 import random
+import uuid
+from io import BytesIO
+from urllib.parse import urlsplit
 from urllib.parse import quote
 from pydantic import Field
+from PIL import Image
 
 # Lazy import for yarl to avoid dependency issues
 try:
@@ -22,13 +27,15 @@ try:
     from . import db
     from .storage import save_image, record_generation
     from .logger import get_logger, setup_logging
-    from .paths import load_config, history_disabled
+    from .paths import load_config, history_disabled, get_data_dir, get_outputs_dir
+    from .edit_validation import decode_edit_image, read_edit_path, validate_edit_settings
 except ImportError:
     from hardware import get_available_models, normalize_precision, MODEL_ID_MAP
     import db
     from storage import save_image, record_generation
     from logger import get_logger, setup_logging
-    from paths import load_config, history_disabled
+    from paths import load_config, history_disabled, get_data_dir, get_outputs_dir
+    from edit_validation import decode_edit_image, read_edit_path, validate_edit_settings
 
 # Lazy imports for heavy dependencies
 def _get_engine():
@@ -48,13 +55,161 @@ def _get_worker():
         from .worker import run_in_worker, run_in_worker_nowait
         return run_in_worker, run_in_worker_nowait
     except ImportError:
-        # When running directly, add to path and import
         import sys
-        from pathlib import Path
         sys.path.insert(0, str(Path(__file__).parent))
         from worker import run_in_worker, run_in_worker_nowait
         return run_in_worker, run_in_worker_nowait
 
+
+def _get_edit_engine():
+    """Load image editing only when an edit tool is called."""
+    try:
+        from .engine import edit_image, cleanup_memory
+    except ImportError:
+        from engine import edit_image, cleanup_memory
+    return edit_image, cleanup_memory
+
+
+def _edit_remote_base_url(ctx: Optional[Context]) -> str:
+    """Resolve an HTTP origin before running a remote edit operation."""
+    configured = os.getenv("ZIMAGE_BASE_URL")
+    if configured:
+        return configured.rstrip("/")
+    request = getattr(getattr(ctx, "request_context", None), "request", None)
+    if request is None:
+        raise ValueError("Set ZIMAGE_BASE_URL for remote MCP image links")
+    headers = getattr(request, "headers", {}) or {}
+    host = headers.get("x-forwarded-host") or headers.get("host")
+    proto = headers.get("x-forwarded-proto")
+    if host:
+        return f"{proto or 'http'}://{host}".rstrip("/")
+    base_url = getattr(request, "base_url", None)
+    if base_url:
+        return str(base_url).rstrip("/")
+    url = getattr(request, "url", None)
+    if url:
+        parsed = urlsplit(str(url))
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+    raise ValueError("Set ZIMAGE_BASE_URL for remote MCP image links")
+
+
+async def _edit_impl(
+    mode: Literal["img2img", "inpaint"],
+    prompt: str,
+    source_id: int | None,
+    source_image_base64: str | None,
+    source_path: str | None,
+    mask_image_base64: str | None,
+    mask_path: str | None,
+    strength: float,
+    steps: int,
+    width: int | None,
+    height: int | None,
+    seed: int | None,
+    precision: str,
+    transport: Literal["stdio", "sse", "streamable_http"],
+    ctx: Optional[Context],
+) -> list[types.TextContent | types.ResourceLink | types.ImageContent]:
+    """Edit through the shared engine and return metadata, a link, and a preview."""
+    if not prompt or not prompt.strip():
+        raise ValueError("Prompt is required")
+    if sum(value is not None for value in (source_id, source_image_base64, source_path)) != 1:
+        raise ValueError("Provide one of source_id, source_image_base64, or source_path")
+    if transport != "stdio" and (source_path is not None or mask_path is not None):
+        raise ValueError("Local paths are available only with stdio transport")
+    if mode == "inpaint" and (mask_image_base64 is None) == (mask_path is None):
+        raise ValueError("Provide one mask_image_base64 or mask_path for inpainting")
+    if mode == "img2img" and (mask_image_base64 is not None or mask_path is not None):
+        raise ValueError("Img2img does not use a mask")
+    remote_base_url = _edit_remote_base_url(ctx) if transport != "stdio" else None
+
+    config = load_config()
+    precision = normalize_precision(precision)
+
+    parent_id = source_id
+    if source_id is not None:
+        item = db.get_generation(source_id)
+        if not item or not item.get("filename"):
+            raise ValueError(f"History item {source_id} not found")
+        source_file = get_outputs_dir() / Path(item["filename"]).name
+        source_bytes = read_edit_path(source_file, "History image file")
+    elif source_path is not None:
+        source_bytes = read_edit_path(Path(source_path).expanduser(), "Source image")
+    else:
+        if len(source_image_base64) > 28 * 1024 * 1024:
+            raise ValueError("Source image is too large")
+        try:
+            source_bytes = base64.b64decode(source_image_base64, validate=True)
+        except binascii.Error as exc:
+            raise ValueError("Source image must be valid base64") from exc
+    init_image = decode_edit_image(source_bytes, "source image")
+
+    mask = None
+    if mode == "inpaint":
+        if mask_path is not None:
+            mask_bytes = read_edit_path(Path(mask_path).expanduser(), "Mask image")
+        else:
+            if len(mask_image_base64) > 28 * 1024 * 1024:
+                raise ValueError("Mask image is too large")
+            try:
+                mask_bytes = base64.b64decode(mask_image_base64, validate=True)
+            except binascii.Error as exc:
+                raise ValueError("Mask image must be valid base64") from exc
+        mask = decode_edit_image(mask_bytes, "mask image").convert("L")
+        if mask.size != init_image.size or not mask.getbbox():
+            raise ValueError("Mask must match source dimensions and contain a white area")
+
+    width = width or max(16, round(init_image.width / 16) * 16)
+    height = height or max(16, round(init_image.height / 16) * 16)
+    validate_edit_settings(strength, steps, width, height, config)
+
+    actual_seed = seed if seed is not None else random.randint(0, 2**31 - 1)
+    edit_image, cleanup_memory = _get_edit_engine()
+    run_in_worker, run_in_worker_nowait = _get_worker()
+    started = time.time()
+    image = await run_in_worker(
+        edit_image, prompt=prompt, init_image=init_image, mask_image=mask,
+        strength=strength, steps=steps, width=width, height=height,
+        seed=actual_seed, precision=precision, loras=[],
+    )
+    output_path = save_image(image, prompt)
+    source_filename = None
+    if parent_id is None and not history_disabled():
+        inputs_dir = get_data_dir() / "inputs"
+        inputs_dir.mkdir(parents=True, exist_ok=True)
+        source_filename = f"{uuid.uuid4().hex}.png"
+        init_image.convert("RGB").save(inputs_dir / source_filename)
+    record_generation(
+        prompt=prompt, steps=steps, width=image.width, height=image.height,
+        filename=output_path.name, generation_time=time.time() - started,
+        file_size_kb=output_path.stat().st_size / 1024,
+        model=MODEL_ID_MAP[precision], cfg_scale=0.0, seed=actual_seed,
+        precision=precision, parent_id=parent_id, source_filename=source_filename,
+        mode=mode, strength=strength,
+    )
+    run_in_worker_nowait(cleanup_memory)
+
+    if transport == "stdio":
+        uri = output_path.resolve().as_uri()
+    else:
+        uri = f"{remote_base_url}/outputs/{quote(output_path.name, safe='')}"
+    metadata = {
+        "message": "Image edited successfully", "mode": mode,
+        "file_path" if transport == "stdio" else "url": str(output_path.resolve()) if transport == "stdio" else uri,
+        "filename": output_path.name, "width": image.width, "height": image.height,
+        "seed": actual_seed, "strength": strength, "precision": precision,
+        "parent_id": parent_id,
+    }
+    preview = image.copy()
+    preview.thumbnail((400, 400))
+    buffer = BytesIO()
+    preview.save(buffer, format="PNG")
+    return [
+        types.TextContent(type="text", text=json.dumps(metadata)),
+        types.ResourceLink(type="resource_link", name=output_path.name, uri=uri, mimeType="image/png"),
+        types.ImageContent(type="image", data=base64.b64encode(buffer.getvalue()).decode(), mimeType="image/png"),
+    ]
 # Silence SDNQ/Triton noisy logs on stdout; keep MCP stdio clean
 os.environ.setdefault("SDNQ_LOG_LEVEL", "ERROR")
 
@@ -85,8 +240,12 @@ mcp = FastMCP("Z-Image Studio")
 
 def _infer_transport(ctx: Optional[Context]) -> Literal["stdio", "sse", "streamable_http"]:
     """Infer transport based on whether we have an HTTP request context."""
-    if ctx and getattr(getattr(ctx, "request_context", None), "request", None):
-        # Could be SSE or Streamable HTTP, default to SSE for backward compatibility
+    request = getattr(getattr(ctx, "request_context", None), "request", None)
+    if request is not None and any(
+        getattr(request, attribute, None) is not None
+        for attribute in ("headers", "url", "base_url")
+    ):
+        # The SDK attaches a Starlette request for HTTP transports, and None for stdio.
         return "sse"
     return "stdio"
 
@@ -505,6 +664,56 @@ async def generate(
         precision=precision,
         transport=transport,
         ctx=ctx,
+    )
+
+
+@mcp.tool()
+async def img2img(
+    prompt: str,
+    source_id: int | None = None,
+    source_image_base64: str | None = None,
+    source_path: str | None = None,
+    strength: float = 0.6,
+    steps: int = 9,
+    width: int | None = None,
+    height: int | None = None,
+    seed: int | None = None,
+    precision: str = "q8",
+    ctx: Optional[Context] = None,
+) -> list[types.TextContent | types.ResourceLink | types.ImageContent]:
+    """Edit an image with Turbo. Supply a history ID, base64 image, or local stdio path."""
+    return await _edit_impl(
+        mode="img2img", prompt=prompt, source_id=source_id,
+        source_image_base64=source_image_base64, source_path=source_path,
+        mask_image_base64=None, mask_path=None, strength=strength,
+        steps=steps, width=width, height=height, seed=seed,
+        precision=precision, transport=_infer_transport(ctx), ctx=ctx,
+    )
+
+
+@mcp.tool()
+async def inpaint(
+    prompt: str,
+    source_id: int | None = None,
+    source_image_base64: str | None = None,
+    source_path: str | None = None,
+    mask_image_base64: str | None = None,
+    mask_path: str | None = None,
+    strength: float = 1.0,
+    steps: int = 9,
+    width: int | None = None,
+    height: int | None = None,
+    seed: int | None = None,
+    precision: str = "q8",
+    ctx: Optional[Context] = None,
+) -> list[types.TextContent | types.ResourceLink | types.ImageContent]:
+    """Replace white masked areas. Remote clients supply the mask as base64 PNG."""
+    return await _edit_impl(
+        mode="inpaint", prompt=prompt, source_id=source_id,
+        source_image_base64=source_image_base64, source_path=source_path,
+        mask_image_base64=mask_image_base64, mask_path=mask_path,
+        strength=strength, steps=steps, width=width, height=height,
+        seed=seed, precision=precision, transport=_infer_transport(ctx), ctx=ctx,
     )
 
 @mcp.tool()
