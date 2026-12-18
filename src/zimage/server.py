@@ -620,7 +620,7 @@ async def generate(req: GenerateRequest, background_tasks: BackgroundTasks):
             "loras": req.loras
         }
     except Exception as e:
-        logger.error(f"Error generating image: {e}")
+        logger.exception("Error generating image")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/history")
